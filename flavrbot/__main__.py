@@ -88,6 +88,7 @@ async def main() -> int:
         link.on_core_lost = pinger.core_lost
         link.owner_live = promo.owner_live      # offline everywhere = the stream ended; Core closing isn't a crash
         link.on_core_back = pinger.core_back
+        link.on_promos = bot.post_drops          # merch drop post (/setup merch-drops; off until a channel is set)
 
         # FlaVR Promo saw the owner go live / end / change game: live mode follows, even with Core off
         async def on_owner(live: bool, game: str) -> None:

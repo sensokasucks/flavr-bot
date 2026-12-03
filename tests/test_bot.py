@@ -16,10 +16,10 @@ async def test_commands_register():
     names = sorted(c.name for c in bot.tree.get_commands() if not isinstance(c, app_commands.ContextMenu))
     # the community calendar's message menu moved to FlaVR Promo with the split (2026-11-20)
     assert not [c for c in bot.tree.get_commands() if isinstance(c, app_commands.ContextMenu)]
-    assert names == ["backup", "birthday", "core", "growth", "live-mode", "lockdown", "mod", "modmail", "pings",
-                     "points", "queue", "roles", "said", "setup", "status", "wake", "warn", "warnings", "welcome"]
+    assert names == ["backup", "birthday", "core", "growth", "live-mode", "lockdown", "merch", "mod", "modmail",
+                     "pings", "points", "queue", "roles", "said", "setup", "sponsor", "status", "wake", "warn", "warnings", "welcome"]
     setup = next(c for c in bot.tree.get_commands() if c.name == "setup")
-    assert sorted(c.name for c in setup.commands) == ["check", "mod-log", "modmail", "moments", "recap-channel",
+    assert sorted(c.name for c in setup.commands) == ["check", "merch-drops", "mod-log", "modmail", "moments", "recap-channel",
                                                       "starboard"]
     core = next(c for c in bot.tree.get_commands() if c.name == "core")
     assert [c.name for c in core.commands] == ["done"]

@@ -7,8 +7,11 @@ up to an hour to show the first time):
   Anyone
     /points [name]      points from Stream Core's last copy (works while the stream PC is off)
     /queue              video requests: now playing, up next, waiting
+    /merch  /sponsor    the streamer's merch / sponsors running today (Stream Core's Setup → Merch &
+                        sponsors list, flavrbot/promos.py; works while the stream PC is off)
   Owner (OWNER_ID) or Manage Server
     /setup recap-channel [channel]   where the after-stream recap goes (flavrbot/recap.py; none = DM only)
+    /setup merch-drops [channel]     post new merch there on the day it starts (off until set)
   Server care (flavrbot/server_care.py; owner or Manage Server)
     /setup mod-log channel    where the mod log goes      /setup check   what the bot still needs
     /roles add role [label] [emoji] | remove role | list | post channel [title] [text]   role buttons
@@ -60,6 +63,7 @@ from . import said
 from .core_link import CoreLink
 from .pings import KINDS, Pinger, length
 from .promo_link import PromoLink
+from . import promos as promo_cards
 from .store import Store
 
 log = logging.getLogger("flavrbot.bot")
@@ -124,6 +128,44 @@ class FlavrBot(discord.Client):
             log.info("recap channel %s not found (deleted, or the bot can't see it)", channel_id)
             return
         await channel.send(text[:2000], allowed_mentions=NO_PINGS, suppress_embeds=True)
+
+    def promo_embed(self, item: Dict, today: str) -> discord.Embed:
+        """One merch / sponsor card (flavrbot/promos.py ``card``) as an embed, for /merch, /sponsor
+        and the drop post. The footer carries the sponsor's ad label and how old Core's copy is."""
+        c = promo_cards.card(item, today)
+        e = discord.Embed(title=c["title"], description=c["description"] or None, url=c["url"] or None,
+                          color=c["color"])
+        for name, value in c["fields"]:
+            e.add_field(name=name, value=value, inline=True)
+        if c["image"]:
+            e.set_thumbnail(url=c["image"])
+        footer = " · ".join(x for x in (c["footer"], f"updated {ago(self.link.promos_at)}") if x)
+        e.set_footer(text=footer)
+        return e
+
+    async def post_drops(self, copy: Dict) -> None:
+        """CoreLink.on_promos (flavrbot/core_link.py): after each "promos" message, post merch that
+        starts today and wasn't posted yet to /setup merch-drops' channel (kv promo_drop_channel).
+        Nothing happens until a channel is picked. Sponsors are never posted on their own."""
+        channel_id = self.store.get("promo_drop_channel", "")
+        if not channel_id:
+            return
+        today = promo_cards.today_str(self.settings.timezone)
+        announced = self.store.get("promos.announced", []) or []
+        drops = promo_cards.new_drops(copy, today, announced)
+        if not drops:
+            return
+        # remembered first: a failing post isn't retried every 5 minutes into a channel that refuses it
+        self.store.put("promos.announced", promo_cards.remember(announced, drops))
+        channel = self.get_channel(int(channel_id))
+        if channel is None:
+            log.info("merch drop channel %s not found (deleted, or the bot can't see it)", channel_id)
+            return
+        embeds = [self.promo_embed(i, today) for i in drops[:promo_cards.PER_REPLY]]
+        try:
+            await channel.send("🛍️ New merch today!", embeds=embeds, allowed_mentions=NO_PINGS)
+        except discord.HTTPException:
+            log.exception("merch drop post failed")
 
     def is_owner_id(self, user: discord.abc.User) -> bool:
         return user.id == self.settings.owner_id
@@ -326,7 +368,35 @@ class FlavrBot(discord.Client):
                 lines.append(f"⏳ {q['pending']} waiting for a yes")
             await inter.response.send_message("\n".join(lines) or "The queue is empty.", allowed_mentions=NO_PINGS)
 
+        async def promo_answer(inter: discord.Interaction, kind: str) -> None:
+            # /merch and /sponsor: today's promos from Core's stored copy (flavrbot/promos.py), up to PER_REPLY
+            today = promo_cards.today_str(bot.settings.timezone)
+            items = promo_cards.running(bot.link.promos, kind, today)
+            if not items:
+                await inter.response.send_message(promo_cards.empty_text(kind, bot.link.promos), ephemeral=True)
+                return
+            await inter.response.send_message(embeds=[bot.promo_embed(i, today) for i in items[:promo_cards.PER_REPLY]],
+                                              allowed_mentions=NO_PINGS)
+
+        @tree.command(name="merch", description="The streamer's merch")
+        async def merch(inter: discord.Interaction):
+            await promo_answer(inter, "merch")
+
+        @tree.command(name="sponsor", description="The streamer's sponsors (ads)")
+        async def sponsor(inter: discord.Interaction):
+            await promo_answer(inter, "sponsor")
+
         setup = app_commands.Group(name="setup", description="Bot settings (owner or Manage Server)")
+
+        @setup.command(name="merch-drops", description="Post new merch here on the day it starts (leave out to stop)")
+        async def setup_merch_drops(inter: discord.Interaction, channel: Optional[discord.TextChannel] = None):
+            # kv promo_drop_channel, read by FlavrBot.post_drops after each "promos" message from Core
+            if not await managers_only(inter):
+                return
+            bot.store.put("promo_drop_channel", str(channel.id) if channel else "")
+            await inter.response.send_message(
+                f"New merch goes to {channel.mention} on the day it starts (set the start date in Stream Core)."
+                if channel else "New merch is no longer posted.", ephemeral=True)
 
         @setup.command(name="recap-channel", description="Where the after-stream recap goes (leave out to stop)")
         async def setup_recap(inter: discord.Interaction, channel: Optional[discord.TextChannel] = None):

@@ -2,7 +2,8 @@
 The Stream Core side door: Core (on the stream PC) sends what it knows to this bot.
 
   POST /core/push   Authorization: Bearer <FLAVR_CORE_KEY>
-                    {"type": "hello" | "heartbeat" | "stream" | "alert" | "snapshot" | "chat" | "chat_cleared" | "moment",
+                    {"type": "hello" | "heartbeat" | "stream" | "alert" | "snapshot" | "chat" | "chat_cleared" | "moment"
+                             | "promos",
                      "data": {...}, "at": unix s}
                     answer {"ok": true, "chat_since": <highest chat row id the bot has>}
   GET  /health      {"ok": true}  (no password; Docker's health check)
@@ -22,6 +23,9 @@ What this file does with them (``CoreLink``):
   * keeps a copy of Core's saved chat ("chat" lines into the chat table, "chat_cleared" wipes
     it) for /said (flavrbot/said.py). Every answer carries ``chat_since``, so Core knows which
     lines to send next (a new or wiped copy fills itself in from Core's history);
+  * keeps the newest merch & sponsors list ("promos", Core's Setup → Merch & sponsors) in kv
+    core.promos for /merch and /sponsor (flavrbot/promos.py) and calls ``on_promos(copy)`` so the
+    optional "new merch drop" post can go out;
   * watches the heartbeat: no heartbeat for HEARTBEAT_LATE_SEC while Core last said "live" calls
     ``on_core_lost()``; the next heartbeat after that calls ``on_core_back()``. Two things keep
     that alarm quiet after a stream that simply ended (Sen 2026-11-20: Core was closed before it
@@ -62,6 +66,7 @@ class CoreLink:
         self.on_stream: Optional[Callback] = None
         self.on_alert: Optional[Callback] = None
         self.on_moment: Optional[Callback] = None      # flavrbot/recap.py Recapper.on_moment
+        self.on_promos: Optional[Callback] = None      # flavrbot/bot.py FlavrBot.post_drops (merch drop post)
         self.on_core_lost: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None
         self.on_core_back: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None
         self.lost = False                       # True after on_core_lost until a heartbeat comes
@@ -74,6 +79,9 @@ class CoreLink:
         self.heartbeat_at: Optional[float] = store.get("core.heartbeat_at")
         self.snapshot: Dict[str, Any] = store.get("core.snapshot", {}) or {}
         self.snapshot_at: Optional[float] = store.get("core.snapshot_at")
+        # Core's merch & sponsors list ({enabled, items}) and when it came; read by /merch and /sponsor
+        self.promos: Dict[str, Any] = store.get("core.promos", {}) or {}
+        self.promos_at: Optional[float] = store.get("core.promos_at")
         self.refused = 0                        # pushes with a wrong password (shown on /status)
         self._runner: Optional[web.AppRunner] = None
         self._watch: Optional[asyncio.Task] = None
@@ -157,6 +165,16 @@ class CoreLink:
             # chat suddenly got busy (Core's core/chat_moments.py): {at, cpm, baseline, clip?, clip_error?}
             if self.on_moment and data.get("at"):
                 await self.on_moment(data)
+        elif kind == "promos" and isinstance(data, dict):
+            # merch & sponsors running today with "Discord bots" ticked (core/promos.py companion_list):
+            # {enabled, items: [{id, kind, name, line, link, code, label, image_url, starts, ends}]}
+            self.promos = {"enabled": bool(data.get("enabled")),
+                           "items": [i for i in (data.get("items") or []) if isinstance(i, dict)][:30]}
+            self.promos_at = now
+            self.store.put("core.promos", self.promos)
+            self.store.put("core.promos_at", now)
+            if self.on_promos:
+                await self.on_promos(self.promos)
         elif kind == "chat" and isinstance(data, dict):
             # a batch of Core's saved chat lines (oldest first), for /said
             lines = [ln for ln in (data.get("lines") or []) if isinstance(ln, dict)]

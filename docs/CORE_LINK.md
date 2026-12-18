@@ -10,8 +10,10 @@ Every message is `POST /core/push` with `Authorization: Bearer <FLAVR_CORE_KEY>`
 ```
 
 The bot answers `{"ok": true, "chat_since": 1234}` (200; `chat_since` = the highest Core chat
-row id the bot has, 0 when it has none), 401 for a wrong password, 400 for a broken body. Core keeps
-unsent stream events and alerts and tries again (5 s, doubling to 2 minutes).
+row id the bot has, 0 when it has none), 401 for a wrong password, 400 for a broken body, and 503
+`{"ok": false, "error": "starting"}` for the first seconds after the bot starts, until Discord is ready
+(so nothing is accepted and then lost). Core keeps unsent stream events and alerts and tries again on
+any answer but 200 (5 s, doubling to 2 minutes).
 
 | type | when | data |
 |---|---|---|

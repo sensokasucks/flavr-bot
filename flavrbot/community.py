@@ -6,23 +6,29 @@ flavrbot/server_care.py; this file adds:
   Welcome          /welcome setup channel [message] [starter_role] [dm]: a welcome post (or DM) for
                    each new member with the rules channel and calendar linked; /welcome rules-button
                    posts an "I read the rules" button that hands out the starter role (custom id
-                   ``flavr-rules``, answered in ``on_interaction`` so it survives restarts).
+                   ``flavr-rules``, answered in ``on_interaction`` so it survives restarts). The role
+                   passes flavrbot/server_care.py ``hand_out_problem`` when picked and on every click.
   Raid protection  RAID_JOINS joins within RAID_WINDOW_SEC → lockdown: 30 s slowmode on every channel
                    everyone can type in, server invites paused, the owner DMed and the mod log told.
                    /lockdown off puts every channel's old slowmode back and opens invites again;
                    /lockdown on does it by hand.
   Warnings         /warn member reason (DMs them, logs it); /warnings member [clear]. Every
                    WARN_LIMIT-th warning inside WARN_DAYS days times them out for WARN_TIMEOUT_MIN.
+                   Only on members below the moderator's highest role (``outranks``); nobody clears
+                   their own warnings.
   Modmail          a member DMs the bot → a thread in the modmail channel (/setup modmail). What mods
                    write in that thread goes back to the member as a DM from the bot (lines starting
                    with // stay among the mods); /modmail close ends it.
   Live mode        while the owner is live (Stream Core, or FlaVR Promo's go-live watcher through
                    PROMO_URL): slowmode on the channels picked with /live-mode add, and a voice channel renamed "🔴 LIVE: game"
-                   (/live-mode voice). Everything goes back when the stream ends.
+                   (/live-mode voice). Everything goes back when the stream ends. One change at a time,
+                   state saved before the first edit; Promo's first answer after a restart catches up.
   Starboard        /setup starboard channel [emoji] [count]: a message that gets ``count`` of that emoji
-                   is reposted there once, and its count kept up to date.
+                   is reposted there once, and its count kept up to date. Never from mods-only or
+                   age-restricted channels (``star_source_ok``).
   Member moments   /setup moments channel [role]: server anniversaries and opt-in birthdays
-                   (/birthday set month day) posted at MOMENTS_HOUR, with ``role`` for the day.
+                   (/birthday set month day) posted at MOMENTS_HOUR, with ``role`` for the day (anyone
+                   can set today as their birthday, so the role passes ``hand_out_problem`` too).
   Growth stats     joins and leaves counted per week (Sunday start); the owner gets last week's numbers
                    on Sunday at MOMENTS_HOUR (/pings kind ``growth``); /growth shows the last 4 weeks.
 
@@ -50,6 +56,8 @@ from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
+
+from .server_care import hand_out_problem
 
 log = logging.getLogger("flavrbot.community")
 NO_PINGS = discord.AllowedMentions.none()
@@ -98,6 +106,33 @@ def active_warnings(warns: List[Dict[str, Any]], now: float, days: int) -> List[
 def warn_triggers_timeout(active: int, limit: int) -> bool:
     """Every ``limit``-th active warning (3rd, 6th, ...) brings a timeout."""
     return limit > 0 and active > 0 and active % limit == 0
+
+
+def star_source_ok(ch: Any, guild: Any) -> bool:
+    """May a message in ``ch`` go to the starboard? Not when the channel (a thread: its parent) is
+    age-restricted, and not when @everyone can't read it (a mods-only or members-only channel): the
+    board would show its words to everyone who can see the board. Used by Community.on_raw_reaction_add."""
+    nsfw = getattr(ch, "is_nsfw", None)
+    if callable(nsfw) and nsfw():
+        return False
+    try:
+        return bool(ch.permissions_for(guild.default_role).view_channel)
+    except Exception:                       # noqa: BLE001  can't tell: leave it off the board
+        return False
+
+
+def outranks(actor: Any, target: Any, bot_owner_id: int = 0) -> bool:
+    """True when ``actor`` may moderate ``target`` (/warn, /warnings clear; scan 2026-12-17): the bot's
+    owner (OWNER_ID) and the server's owner always may; nobody may act on the server's owner; anyone
+    else only on members whose highest role is strictly below their own (as Discord's own timeout and
+    kick rules work). Both are discord.Member (``top_role``, ``guild.owner_id``)."""
+    owner_of_server = getattr(getattr(target, "guild", None), "owner_id", None)
+    if actor.id == bot_owner_id or actor.id == owner_of_server:
+        return True
+    if target.id == owner_of_server:
+        return False
+    a, t = getattr(actor, "top_role", None), getattr(target, "top_role", None)
+    return a is not None and t is not None and t < a
 
 
 def week_key(d: date) -> str:
@@ -154,6 +189,12 @@ class Community:
         self.warn_limit, self.warn_days, self.warn_timeout_min = warn_limit, warn_days, warn_timeout_min
         self.moments_hour = moments_hour
         self.ping = ping                    # flavrbot/pings.py Pinger.ping (kind, text): the weekly growth DM
+        # live mode: Stream Core and FlaVR Promo can both report the same start at once; one change at a
+        # time, or the second run reads the first run's slowmode as "the old value" and it sticks (scan 2026-12-17)
+        self._live_lock = asyncio.Lock()
+        # starboard: one lock per server (guild id → lock), so two reactions landing together post a message
+        # only once (stars are rare; waiting for the other run costs a second at most)
+        self._star_locks: Dict[int, asyncio.Lock] = {}
 
     # settings
     def get(self, name: str, guild_id: int) -> Dict[str, Any]:
@@ -256,6 +297,14 @@ class Community:
             return
         if role in member.roles:
             await inter.response.send_message("You're already in. 👍", ephemeral=True)
+            return
+        # checked again at click time (flavrbot/server_care.py hand_out_problem): the role may have been
+        # given a risky permission after /welcome setup picked it
+        problem = hand_out_problem(role)
+        if problem:
+            log.warning("rules button refused: %s", problem)
+            await inter.response.send_message("The starter role can't be handed out right now. Ask a moderator.",
+                                              ephemeral=True)
             return
         try:
             await member.add_roles(role, reason="Read the rules")
@@ -455,56 +504,81 @@ class Community:
     # ── live mode ──
     async def live_mode(self, live: bool, game: str = "") -> None:
         """The owner's stream started (``live``) or ended. Called from flavrbot/__main__.py for FlaVR Promo's
-        go-live watcher (flavrbot/promo_link.py on_owner) and for Stream Core's stream messages; doing it twice is harmless."""
-        for g in list(self.bot.guilds):
-            lm = self.get("live_mode", g.id)
-            if not lm.get("channels") and not lm.get("voice"):
-                continue
-            if live == bool(lm.get("on")) and not (live and game and game != lm.get("game")):
-                continue
-            if live and not lm.get("on"):
-                old: Dict[str, int] = {}
-                for cid in lm.get("channels") or []:
-                    ch = g.get_channel(int(cid))
-                    if ch is None:
-                        continue
+        go-live watcher (flavrbot/promo_link.py on_owner, including its first answer after a bot start, which
+        catches up a start or end the bot missed while it was down) and for Stream Core's stream messages;
+        doing it twice is harmless.
+
+        One call at a time (``_live_lock``), and the state (on, the old slowmodes, the voice channel's old
+        name) is saved BEFORE the first channel is changed, so a second report or a bot restart halfway
+        never mistakes the live slowmode / "🔴 LIVE" name for the values to put back."""
+        async with self._live_lock:
+            for g in list(self.bot.guilds):
+                try:
+                    await self._live_mode_one(g, live, game)
+                except Exception:                  # noqa: BLE001  one server's trouble mustn't stop the others
+                    log.exception("live mode failed in %s", getattr(g, "id", "?"))
+
+    async def _live_mode_one(self, g: Any, live: bool, game: str) -> None:
+        """live_mode for one server (kv live_mode.<g>); only called with ``_live_lock`` held."""
+        lm = self.get("live_mode", g.id)
+        if not lm.get("channels") and not lm.get("voice"):
+            return
+        if live == bool(lm.get("on")) and not (live and game and game != lm.get("game")):
+            return
+        vc = g.get_channel(int(lm["voice"])) if lm.get("voice") else None
+        starting = live and not lm.get("on")
+        chans = []
+        if starting:
+            # 1) remember what to put back, and save it, before touching anything
+            old: Dict[str, int] = {}
+            for cid in lm.get("channels") or []:
+                ch = g.get_channel(int(cid))
+                if ch is not None:
                     old[cid] = ch.slowmode_delay or 0
-                    try:
-                        await ch.edit(slowmode_delay=int(lm.get("slowmode") or 10), reason="FlaVR Bot: stream started")
-                    except discord.HTTPException:
-                        pass
-                lm["old"] = old
-            vc = g.get_channel(int(lm["voice"])) if lm.get("voice") else None
+                    chans.append(ch)
+            lm["old"] = old
             if vc is not None:
-                if live:
-                    if not lm.get("on"):
-                        lm["voice_name"] = vc.name          # put back when the stream ends
-                    name = (f"🔴 LIVE: {game}" if game else "🔴 LIVE")[:100]
-                    if vc.name != name:
-                        try:
-                            await vc.edit(name=name, reason="FlaVR Bot: stream live")
-                        except discord.HTTPException:
-                            pass
-                elif lm.get("voice_name") and vc.name != lm["voice_name"]:
+                lm["voice_name"] = vc.name          # put back when the stream ends
+        lm["on"], lm["game"] = live, game if live else ""
+        back = {} if live else dict(lm.get("old") or {})
+        back_name = "" if live else str(lm.get("voice_name") or "")
+        if not live:
+            lm.pop("old", None)
+            lm.pop("voice_name", None)
+        self.put("live_mode", g.id, lm)
+        # 2) then change the channels
+        for ch in chans:
+            try:
+                await ch.edit(slowmode_delay=int(lm.get("slowmode") or 10), reason="FlaVR Bot: stream started")
+            except discord.HTTPException:
+                pass
+        if vc is not None:
+            if live:
+                name = (f"🔴 LIVE: {game}" if game else "🔴 LIVE")[:100]
+                if vc.name != name:
                     try:
-                        await vc.edit(name=lm["voice_name"], reason="FlaVR Bot: stream ended")
+                        await vc.edit(name=name, reason="FlaVR Bot: stream live")
                     except discord.HTTPException:
                         pass
-            if not live:
-                for cid, slow in (lm.get("old") or {}).items():
-                    ch = g.get_channel(int(cid))
-                    if ch is not None:
-                        try:
-                            await ch.edit(slowmode_delay=int(slow), reason="FlaVR Bot: stream ended")
-                        except discord.HTTPException:
-                            pass
-                lm.pop("old", None)
-                lm.pop("voice_name", None)
-            lm["on"], lm["game"] = live, game if live else ""
-            self.put("live_mode", g.id, lm)
+            elif back_name and vc.name != back_name:
+                try:
+                    await vc.edit(name=back_name, reason="FlaVR Bot: stream ended")
+                except discord.HTTPException:
+                    pass
+        for cid, slow in back.items():
+            ch = g.get_channel(int(cid))
+            if ch is not None:
+                try:
+                    await ch.edit(slowmode_delay=int(slow), reason="FlaVR Bot: stream ended")
+                except discord.HTTPException:
+                    pass
 
     # ── starboard ──
     async def on_raw_reaction_add(self, p: discord.RawReactionActionEvent) -> None:
+        """Starboard (/setup starboard; kv starboard.<g>). Called by flavrbot/bot.py for every reaction.
+        One run per server at a time (``_star_locks``), so two reactions arriving together can't
+        both post it. Messages in channels @everyone can't read (mod-only) or in age-restricted (NSFW)
+        channels are never copied to the board (scan 2026-12-17)."""
         if p.guild_id is None:
             return
         sb = self.get("starboard", p.guild_id)
@@ -513,8 +587,15 @@ class Community:
         g = self.bot.get_guild(p.guild_id)
         ch = g.get_channel_or_thread(p.channel_id) if g else None
         board = g.get_channel(int(sb["channel"])) if g else None
-        if ch is None or board is None:
+        if ch is None or board is None or not star_source_ok(ch, g):
             return
+        async with self._star_locks.setdefault(p.guild_id, asyncio.Lock()):
+            await self._star(p, g, ch, board)
+
+    async def _star(self, p: Any, g: Any, ch: Any, board: Any) -> None:
+        """on_raw_reaction_add's work for one message, with its lock held. Reads the settings again
+        inside the lock, so a post saved by the run before this one is seen."""
+        sb = self.get("starboard", p.guild_id)
         try:
             msg = await ch.fetch_message(p.message_id)
         except discord.HTTPException:
@@ -554,6 +635,10 @@ class Community:
         if ch is None or mo.get("done") == today.isoformat():
             return
         role = guild.get_role(int(mo["role"])) if mo.get("role") else None
+        give = role
+        if role is not None and hand_out_problem(role):   # checked again each day (server_care.hand_out_problem)
+            log.warning("birthday role not given: %s", hand_out_problem(role))
+            give = None
         for uid in mo.get("holders") or []:     # yesterday's birthday role comes off
             m = guild.get_member(int(uid))
             if m is not None and role is not None and role in m.roles:
@@ -571,9 +656,9 @@ class Community:
                 await ch.send(f"🎂 Happy birthday, {m.mention}!", allowed_mentions=NO_PINGS)
             except discord.HTTPException:
                 pass
-            if role is not None:
+            if give is not None:
                 try:
-                    await m.add_roles(role, reason="Birthday")
+                    await m.add_roles(give, reason="Birthday")
                     holders.append(uid)
                 except discord.HTTPException:
                     pass
@@ -659,9 +744,10 @@ def register(tree: app_commands.CommandTree, bot: Any, managers_only: Callable[[
         if message is not None:
             w["text"] = "" if message.strip() in ("-", "") else message.replace("\\n", "\n")[:1500]
         if starter_role is not None:
-            if starter_role.is_default() or starter_role.managed or starter_role.permissions.administrator \
-                    or starter_role.permissions.manage_guild or starter_role.permissions.manage_roles:
-                await inter.response.send_message("That role is too powerful to hand out with a button.", ephemeral=True)
+            # the shared check (flavrbot/server_care.py hand_out_problem), again on every click
+            problem = hand_out_problem(starter_role, setter=inter.user, bot_owner_id=bot.settings.owner_id)
+            if problem:
+                await inter.response.send_message(problem, ephemeral=True, allowed_mentions=NO_PINGS)
                 return
             w["role"] = str(starter_role.id)
         if dm is not None:
@@ -717,6 +803,11 @@ def register(tree: app_commands.CommandTree, bot: Any, managers_only: Callable[[
         if member.bot or member.id == inter.user.id:
             await inter.response.send_message("Can't warn that one.", ephemeral=True)
             return
+        # like Discord's own timeouts: only people below you (the 3rd warning times them out)
+        if not outranks(inter.user, member, bot.settings.owner_id):
+            await inter.response.send_message(f"{member.display_name} isn't below your highest role, so you can't "
+                                              "warn them.", ephemeral=True, allowed_mentions=NO_PINGS)
+            return
         await inter.response.defer(ephemeral=True, thinking=True)
         await inter.followup.send(await c.warn(inter.guild, member, inter.user, reason), ephemeral=True)
 
@@ -726,6 +817,12 @@ def register(tree: app_commands.CommandTree, bot: Any, managers_only: Callable[[
         if not await mods_only(inter) or inter.guild is None:
             return
         if clear:
+            # nobody clears their own warnings, or those of someone not below them (the bot's owner may)
+            if not bot.is_owner_id(inter.user) and (member.id == inter.user.id
+                                                    or not outranks(inter.user, member, bot.settings.owner_id)):
+                await inter.response.send_message("You can only clear the warnings of people below your highest "
+                                                  "role, never your own.", ephemeral=True)
+                return
             all_ = c.get("warns", inter.guild.id)
             all_.pop(str(member.id), None)
             c.put("warns", inter.guild.id, all_)
@@ -882,9 +979,15 @@ def register(tree: app_commands.CommandTree, bot: Any, managers_only: Callable[[
         if not await managers_only(inter) or inter.guild is None:
             return
         mo = c.get("moments", inter.guild.id)
-        mo["channel"] = str(channel.id) if channel else ""
         if role is not None:
+            # the birthday role goes to whoever sets today as their birthday: the shared check
+            # (flavrbot/server_care.py hand_out_problem), again each day before it is given
+            problem = hand_out_problem(role, setter=inter.user, bot_owner_id=bot.settings.owner_id)
+            if problem:
+                await inter.response.send_message(problem, ephemeral=True, allowed_mentions=NO_PINGS)
+                return
             mo["role"] = str(role.id)
+        mo["channel"] = str(channel.id) if channel else ""
         c.put("moments", inter.guild.id, mo)
         await inter.response.send_message(
             f"Anniversaries and birthdays go to {channel.mention} at {c.moments_hour}:00"
@@ -893,5 +996,6 @@ def register(tree: app_commands.CommandTree, bot: Any, managers_only: Callable[[
             ephemeral=True, allowed_mentions=NO_PINGS)
 
 
-__all__ = ["Community", "register", "missing_more", "welcome_text", "RaidWatch", "active_warnings",
+__all__ = ["Community", "register", "missing_more", "welcome_text", "RaidWatch", "active_warnings", "outranks",
+           "star_source_ok",
            "warn_triggers_timeout", "week_key", "birthday_today", "anniversaries", "parse_birthday"]

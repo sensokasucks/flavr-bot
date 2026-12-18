@@ -21,8 +21,10 @@ lets the last chat lines arrive), one message with
 It goes to the channel picked with /setup recap-channel (kv recap_channel) and to the owner's DMs
 (/pings kind "recap", on by default). Nothing in it pings anyone (allowed_mentions none).
 
-Saved in kv: recap_live {started_at, peak} while live, recap_pending {started_at, ended_at} until
-the recap is out (so a bot restart in between still writes it). Who calls it: flavrbot/__main__.py
+Saved in kv: recap_live {started_at, peak} while live, recap_pending {started_at, ended_at, tries,
+posted} until the recap is out, i.e. deleted only after the post and the DM (so a bot restart in
+between, even while the AI is writing, still sends it; at most MAX_TRIES tries, and the channel
+post is never repeated once ``posted``). Who calls it: flavrbot/__main__.py
 wires ``on_stream`` / ``on_alert`` / ``on_moment`` to flavrbot/core_link.py and runs ``run()``.
 """
 
@@ -41,6 +43,7 @@ from .store import Store
 log = logging.getLogger("flavrbot.recap")
 
 TICK = 30.0                     # how often ``run`` looks (peak viewers, a due recap)
+MAX_TRIES = 3                   # a due recap is tried this many times (failures, restarts halfway), then dropped
 TOP_CHATTERS = 5
 AI_LINES = 600                  # chat lines given to the local AI at most (evenly spread over the stream)
 AI_CONTEXT = 16384              # Ollama num_ctx (tokens): its default (2-4k) would silently cut the chat
@@ -240,17 +243,29 @@ class Recapper:
         p = self.store.get("recap_pending")
         if not p or self.clock() < float(p["ended_at"]) + self.delay:
             return None
-        self.store.delete("recap_pending")
         if float(p["ended_at"]) - float(p["started_at"] or 0) < 300:
+            self.store.delete("recap_pending")
             return None                         # under 5 minutes: a test, not a stream
+        # recap_pending stays saved until the recap is out (scan 2026-12-17: a restart while the AI was
+        # writing lost it). Counted first, so a recap that keeps failing (or a bot that keeps restarting
+        # halfway) gives up after MAX_TRIES instead of trying forever.
+        tries = int(p.get("tries") or 0) + 1
+        if tries > MAX_TRIES:
+            log.warning("recap given up after %s tries", MAX_TRIES)
+            self.store.delete("recap_pending")
+            return None
+        self.store.put("recap_pending", {**p, "tries": tries})
         text = await self.build(p)
         channel = str(self.store.get("recap_channel") or "")
-        if channel:
+        if channel and not p.get("posted"):
             try:
                 await self.send_channel(channel, text)
             except Exception:
                 log.exception("recap post failed")
+            # the channel post is never repeated, even if the DM below is cut short by a restart
+            self.store.put("recap_pending", {**p, "tries": tries, "posted": True})
         await self.ping("recap", text)
+        self.store.delete("recap_pending")      # done: only now is it forgotten
         return text
 
     async def run(self) -> None:

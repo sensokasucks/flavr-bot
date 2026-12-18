@@ -5,7 +5,8 @@ The Stream Core side door: Core (on the stream PC) sends what it knows to this b
                     {"type": "hello" | "heartbeat" | "stream" | "alert" | "snapshot" | "chat" | "chat_cleared" | "moment"
                              | "promos",
                      "data": {...}, "at": unix s}
-                    answer {"ok": true, "chat_since": <highest chat row id the bot has>}
+                    answer {"ok": true, "chat_since": <highest chat row id the bot has>};
+                    503 {"ok": false, "error": "starting"} until Discord is ready (``accepting``)
   GET  /health      {"ok": true}  (no password; Docker's health check)
 
 (The calendar pages moved to FlaVR Promo's own port, 3871, with the split on 2026-11-20.)
@@ -75,6 +76,11 @@ class CoreLink:
         # everywhere, None unknown (no PROMO_URL, Promo not answering, or no owner followed there).
         # Set by flavrbot/__main__.py (PromoLink.owner_live, flavrbot/promo_link.py).
         self.owner_live: Callable[[], Optional[bool]] = lambda: None
+        # False while the bot is still connecting to Discord: pushes get 503 and Core keeps them and sends
+        # them again (5 s, doubling), instead of a stream start, alert or merch drop being accepted and then
+        # lost because no channel or server is loaded yet (scan 2026-12-17). Set by flavrbot/__main__.py
+        # to the Discord client's ready_event.is_set.
+        self.accepting: Callable[[], bool] = lambda: True
         self.heartbeat: Dict[str, Any] = store.get("core.heartbeat", {}) or {}
         self.heartbeat_at: Optional[float] = store.get("core.heartbeat_at")
         self.snapshot: Dict[str, Any] = store.get("core.snapshot", {}) or {}
@@ -117,6 +123,8 @@ class CoreLink:
             self.refused += 1
             log.warning("Core push refused: wrong password from %s", request.remote)
             return web.json_response({"ok": False, "error": "wrong password"}, status=401)
+        if not self.accepting():
+            return web.json_response({"ok": False, "error": "starting"}, status=503)
         try:
             msg = await request.json()
         except ValueError:

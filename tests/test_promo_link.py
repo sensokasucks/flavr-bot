@@ -24,7 +24,11 @@ async def test_owner_live_game_streams_and_live_mode():
         link.on_owner = on_owner
         assert link.owner_live() is None                    # nothing read yet
         assert await link.poll() and link.owner_live() is False
-        assert calls == []                                  # the first answer only sets the baseline
+        # the first answer is passed on too: the catch-up after a bot start (live mode ignores "no change")
+        assert calls == [(False, "")]
+        calls.clear()
+        await link.poll()
+        assert calls == []                                  # the same answer again: nothing
         # the owner goes live, then changes game, then ends: live mode hears each change once
         answer.update(owner_live=True, live=[{"name": "Sen", "owner": True, "game": "Valheim"},
                                              {"name": "Lulu", "owner": False, "game": "Art"}])

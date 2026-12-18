@@ -12,9 +12,11 @@ http://127.0.0.1:3871; empty = never asks). The answer (flavrpromo/server.py; ke
 Three things use it:
   * ``owner_live()`` → flavrbot/core_link.py: Stream Core going quiet while Promo sees the owner
     offline everywhere is the end of a stream, not a crash, so no "Core stopped answering" alarm.
-  * ``on_owner(live, game)`` → live mode (flavrbot/community.py): called when the owner goes live,
-    ends, or changes game as Promo sees it, so slowmode / the voice channel name follow the stream
-    even while Stream Core is off. Core's own stream messages still drive it too (harmless twice).
+  * ``on_owner(live, game)`` → live mode (flavrbot/community.py): called with Promo's first answer
+    after the bot starts (catch-up for a start / end missed while the bot was down) and then whenever
+    the owner goes live, ends, or changes game as Promo sees it, so slowmode / the voice channel name
+    follow the stream even while Stream Core is off. Core's own stream messages still drive it too
+    (harmless twice).
   * ``owner_streams`` → the after-stream recap's VOD link (flavrbot/recap.py ``vod``).
 
 When Promo stops answering, ``owner_live()`` goes back to None (unknown) after STALE seconds, so
@@ -97,14 +99,16 @@ class PromoLink:
         return True
 
     async def _tell(self) -> None:
-        """on_owner when the owner's live state or game changed since the last answer. The first
-        answer after a start sets the baseline without calling (live mode remembers its own state)."""
+        """on_owner when the owner's live state or game changed since the last answer, AND on the first
+        answer after the bot starts: that one is the catch-up for a stream that started or ended while
+        the bot was down (scan 2026-12-17). It costs nothing when nothing changed, because live mode
+        compares with its own saved state (flavrbot/community.py Community.live_mode)."""
         live = self.owner_live()
         if live is None:
             return
         now = (live, self.owner_game() if live else "")
         before, self._last = self._last, now
-        if before is None or before == now or not self.on_owner:
+        if before == now or not self.on_owner:
             return
         try:
             await self.on_owner(*now)

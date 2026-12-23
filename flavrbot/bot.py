@@ -56,7 +56,7 @@ from discord import app_commands
 
 from . import sysinfo, wol
 from .config import Settings
-from .server_care import MAX_ROLE_BUTTONS, ServerCare, missing
+from .server_care import MAX_ROLE_BUTTONS, ServerCare, hand_out_problem, missing
 from .community import Community, missing_more
 from . import community as community_cmds
 from . import said
@@ -441,13 +441,11 @@ class FlavrBot(discord.Client):
                             emoji: Optional[str] = None):
             if not await managers_only(inter) or inter.guild is None:
                 return
-            pm = role.permissions
-            if role.is_default() or role.managed or pm.administrator or pm.manage_guild or pm.manage_roles \
-                    or pm.manage_channels or pm.manage_messages or pm.kick_members or pm.ban_members \
-                    or pm.moderate_members or pm.mention_everyone:
-                await inter.response.send_message(f"**{role.name}** can't be a button: it's a bot's own role or it has "
-                                                  "moderator permissions, and anyone could give it to themselves.",
-                                                  ephemeral=True)
+            # the shared check (flavrbot/server_care.py hand_out_problem): no risky permissions, below the
+            # manager's own top role; checked again on every click
+            problem = hand_out_problem(role, setter=inter.user, bot_owner_id=bot.settings.owner_id)
+            if problem:
+                await inter.response.send_message(problem, ephemeral=True, allowed_mentions=NO_PINGS)
                 return
             p = bot.care.panel(inter.guild.id)
             p["roles"] = [r for r in p["roles"] if int(r["id"]) != role.id]

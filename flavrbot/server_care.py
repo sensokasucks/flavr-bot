@@ -64,6 +64,43 @@ REPEAT_CHANNELS = 3
 LOG_COLOURS = {"delete": 0xE5534B, "edit": 0xF8CF33, "join": 0x2AE0D4, "leave": 0x5B5F66,
                "mod": 0xF72CA2, "scam": 0xFF0000, "layout": 0xB7EF33}
 
+# Permissions a role the bot hands out by itself must NOT carry (role buttons, the "I read the rules"
+# starter role, the birthday role). Any member can get those roles, so each of these would make every
+# member a moderator. Names are discord.Permissions attributes. Read by ``hand_out_problem``.
+RISKY_PERMS = ("administrator", "manage_guild", "manage_roles", "manage_channels", "manage_messages",
+               "manage_webhooks", "manage_threads", "manage_nicknames", "manage_expressions", "manage_events",
+               "kick_members", "ban_members", "moderate_members", "mention_everyone", "view_audit_log",
+               "mute_members", "deafen_members", "move_members")
+
+
+def hand_out_problem(role: Any, setter: Any = None, bot_owner_id: int = 0) -> str:
+    """Why the bot must not hand ``role`` to members, or "" when it may (scan 2026-12-17, row 4).
+
+    One check for every role the bot gives by itself: role buttons (/roles add, ServerCare.on_interaction),
+    the rules button's starter role (/welcome setup, Community.on_interaction) and the birthday role
+    (/setup moments, Community.moments). Called twice: when a manager picks the role (``setter`` = that
+    member) and again each time the bot is about to give it (``setter`` None), because someone may add
+    a risky permission to the role later.
+      * never @everyone or a role Discord manages (bots, boosters, integrations);
+      * none of RISKY_PERMS;
+      * with ``setter``: the role sits below the setter's own top role, so a Manage Server holder can't
+        hand out a role above their own. The server's owner and the bot's owner (OWNER_ID, passed as
+        ``bot_owner_id``) are not limited by that."""
+    if role.is_default() or role.managed:
+        return f"**{role.name}** is a bot's own role or @everyone, so it can't be handed out."
+    pm = role.permissions
+    risky = [p for p in RISKY_PERMS if getattr(pm, p, False)]
+    if risky:
+        return (f"**{role.name}** has moderator permissions ({', '.join(p.replace('_', ' ') for p in risky[:3])}), "
+                "and anyone could get it. Take those off the role first.")
+    if setter is not None:
+        guild = getattr(setter, "guild", None)
+        boss = setter.id == bot_owner_id or (guild is not None and getattr(guild, "owner_id", None) == setter.id)
+        top = getattr(setter, "top_role", None)
+        if not boss and top is not None and not role < top:
+            return f"**{role.name}** is not below your own highest role, so you can't hand it out."
+    return ""
+
 # Real sites the lookalike check must never flag (lower case, without "www.").
 REAL_DOMAINS = {
     "discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media", "discord.new",
@@ -560,6 +597,15 @@ class ServerCare:
             await inter.response.send_message("That role isn't on offer any more.", ephemeral=True)
             return
         member = inter.user if isinstance(inter.user, discord.Member) else inter.guild.get_member(inter.user.id)
+        if member is None:
+            return
+        # checked again at click time: someone may have given the role a risky permission since /roles add
+        # (taking a role OFF yourself is always allowed)
+        if role not in member.roles and hand_out_problem(role):
+            log.warning("role button %s refused: %s", role.id, hand_out_problem(role))
+            await inter.response.send_message("That role can't be handed out by a button right now. Ask a moderator.",
+                                              ephemeral=True)
+            return
         try:
             if role in member.roles:
                 await member.remove_roles(role, reason="Role button")
@@ -598,4 +644,4 @@ class ServerCare:
             await asyncio.sleep(600)
 
 
-__all__ = ["ServerCare", "scam_reason", "lookalike", "snapshot", "layout_changes", "gateway_intents", "missing"]
+__all__ = ["ServerCare", "hand_out_problem", "RISKY_PERMS", "scam_reason", "lookalike", "snapshot", "layout_changes", "gateway_intents", "missing"]
